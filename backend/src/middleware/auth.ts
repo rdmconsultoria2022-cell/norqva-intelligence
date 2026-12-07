@@ -177,6 +177,39 @@ export function requireRole(allowedRoles: string[]) {
   };
 }
 
+/**
+ * NORQVA-0164: rota pública que também reconhece a sessão da equipe. A credencial (Authorization ou,
+ * só fora de produção, cabeçalhos x-user-*) é validada por requireRole. Válida e com o perfil exigido:
+ * req.user preenchido. Ausente, inválida, vencida ou sem o perfil: segue como VISITANTE (req.user vazio),
+ * que é o caminho com menos permissão. Assim o checkout de quem está logado no painel nunca quebra, e o
+ * handler decide pelo req.user validado no backend, não pela simples presença de um cabeçalho.
+ */
+export function optionalStaffSession(allowedRoles: string[]) {
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    req.user = undefined;
+    const hasCredential = !!(req.headers['authorization'] || req.headers['x-user-id'] || req.headers['x-user-role']);
+    if (!hasCredential) return next();
+    let done = false;
+    const asVisitor = () => {
+      if (done) return;
+      done = true;
+      req.user = undefined;
+      next();
+    };
+    // requireRole responde recusas com res.status(..).json(..): aqui a recusa vira "visitante".
+    const refuse = { status: () => ({ json: () => asVisitor() }) } as unknown as Response;
+    try {
+      await requireRole(allowedRoles)(req, refuse, () => {
+        if (done) return;
+        done = true;
+        next();
+      });
+    } catch {
+      asVisitor();
+    }
+  };
+}
+
 export function requireRoleOrCheckoutToken(allowedRoles: string[]) {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     const authHeader = req.headers['authorization'];

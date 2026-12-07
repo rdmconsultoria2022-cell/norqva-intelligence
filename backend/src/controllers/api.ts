@@ -2285,10 +2285,11 @@ export async function createCustomer(req: AuthenticatedRequest, res: Response) {
 
   const isDemo = is_demo === true || is_demo === 'true';
   const normalizedEmail = email.trim().toLowerCase();
-  const isInternalOrAdmin = !!(req.user || req.headers['x-user-role'] || req.headers['x-user-id'] || req.headers['authorization']);
+  // NORQVA-0164: equipe = sessão validada no backend (optionalStaffSession), nunca a presença de um cabeçalho.
+  const isStaff = !!(req.user && (req.user.role === 'ADMIN' || req.user.role === 'OPERATIONS'));
 
   // Commercial public checkout requires a valid CPF
-  if (!isDemo && !isInternalOrAdmin && !cpf_cnpj) {
+  if (!isDemo && !isStaff && !cpf_cnpj) {
     return res.status(400).json({ error: 'Informe um CPF válido para continuar.' });
   }
 
@@ -2318,9 +2319,59 @@ export async function createCustomer(req: AuthenticatedRequest, res: Response) {
     }
   }
 
+  const cleanName = name.trim();
+  const cleanPhone = typeof phone === 'string' && phone.trim() ? phone.trim() : null;
+
   try {
-    const existing = await pool.query('SELECT id FROM customers WHERE email = $1 AND is_demo = $2', [normalizedEmail, isDemo]);
-    const isNew = existing.rows.length === 0;
+    if (!isStaff) {
+      // NORQVA-0164: caminho PÚBLICO (checkout e atendente). Conhecer o e-mail não dá direito nenhum:
+      // - e-mail novo: cria o cadastro com os dados informados;
+      // - e-mail que já existe: NÃO altera nome, telefone nem CPF do cadastro (o CPF desta compra viaja
+      //   no pedido, ver createOrder/checkoutPix);
+      // - a resposta é a mesma nos dois casos (201 + só o id), para não revelar se o cadastro existe
+      //   nem devolver dados pessoais.
+      const inserted = await pool.query(
+        `INSERT INTO customers (id, name, email, phone, is_demo, cpf_cnpj_encrypted, cpf_cnpj_hash, cpf_cnpj_encryption_key_version)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (email, is_demo) DO NOTHING
+         RETURNING id`,
+        [crypto.randomUUID(), cleanName, normalizedEmail, cleanPhone, isDemo, encryptedCpf, cpfHash, keyVersion]
+      );
+      let customerId: string;
+      if (inserted.rows.length > 0) {
+        customerId = inserted.rows[0].id;
+        await writeAuditLog(pool, null, 'CUSTOMER_CREATED_PUBLIC', `Cadastro de comprador criado pelo checkout público (${customerId}).`, null, customerId, isDemo).catch(() => null);
+      } else {
+        const existing = await pool.query('SELECT id, name, phone FROM customers WHERE email = $1 AND is_demo = $2', [normalizedEmail, isDemo]);
+        const row = existing.rows[0];
+        if (!row) return res.status(500).json({ error: 'Failed to process customer.' });
+        customerId = row.id;
+        // rastreabilidade sem dados pessoais: só QUAIS campos vieram diferentes e foram ignorados
+        const ignored: string[] = [];
+        if (row.name !== cleanName) ignored.push('nome');
+        if (cleanPhone && row.phone !== cleanPhone) ignored.push('telefone');
+        if (encryptedCpf) ignored.push('cpf');
+        if (ignored.length > 0) {
+          await writeAuditLog(
+            pool,
+            null,
+            'CUSTOMER_PUBLIC_UPDATE_IGNORED',
+            `Checkout público com e-mail já cadastrado (${customerId}): cadastro mantido; campos enviados e não aplicados: ${ignored.join(', ')}.`,
+            null,
+            customerId,
+            isDemo
+          ).catch(() => null);
+        }
+      }
+      return res.status(201).json({ id: customerId });
+    }
+
+    // Equipe autenticada (ADMIN/OPERATIONS): pode criar e corrigir o cadastro, com registro de auditoria.
+    const before = await pool.query(
+      'SELECT id, name, phone, (cpf_cnpj_encrypted IS NOT NULL) AS has_cpf FROM customers WHERE email = $1 AND is_demo = $2',
+      [normalizedEmail, isDemo]
+    );
+    const isNew = before.rows.length === 0;
 
     const query = `
       INSERT INTO customers (id, name, email, phone, is_demo, cpf_cnpj_encrypted, cpf_cnpj_hash, cpf_cnpj_encryption_key_version)
@@ -2336,18 +2387,39 @@ export async function createCustomer(req: AuthenticatedRequest, res: Response) {
     `;
     const result = await pool.query(query, [
       crypto.randomUUID(),
-      name.trim(),
+      cleanName,
       normalizedEmail,
-      phone ? phone.trim() : null,
+      cleanPhone,
       isDemo,
       encryptedCpf,
       cpfHash,
       keyVersion
     ]);
     const row = result.rows[0];
+    const changed: string[] = [];
+    if (isNew) {
+      changed.push('cadastro criado');
+    } else {
+      const b = before.rows[0];
+      if (b.name !== row.name) changed.push('nome');
+      if (b.phone !== row.phone) changed.push('telefone');
+      if (encryptedCpf) changed.push('cpf');
+    }
+    if (changed.length > 0) {
+      await writeAuditLog(
+        pool,
+        req.user!.id || null,
+        isNew ? 'CUSTOMER_CREATED_STAFF' : 'CUSTOMER_PROFILE_UPDATED',
+        `Cadastro do comprador ${row.id} ${isNew ? 'criado' : 'alterado'} por ${req.user!.role} (${changed.join(', ')}).`,
+        null,
+        row.id,
+        isDemo
+      ).catch(() => null);
+    }
     return res.status(isNew ? 201 : 200).json(row);
   } catch (err: any) {
-    console.error('Create customer error:', err);
+    // sem dados pessoais no log (o detalhe do Postgres pode trazer o e-mail)
+    console.error(JSON.stringify({ event: 'CUSTOMER_PROCESS_FAILED', code: err?.code || null }));
     return res.status(500).json({ error: 'Failed to process customer.' });
   }
 }
@@ -2368,6 +2440,9 @@ async function fetchOrderWithItems(client: Pool | PoolClient, filterClause: stri
   const orderRes = await client.query(`SELECT * FROM orders WHERE ${filterClause}`, params);
   if (orderRes.rows.length === 0) return null;
   const order = orderRes.rows[0];
+  // NORQVA-0164: o CPF cifrado da compra nunca sai na resposta
+  delete order.checkout_cpf_cnpj_encrypted;
+  delete order.checkout_cpf_cnpj_key_version;
   const itemsRes = await client.query('SELECT * FROM order_items WHERE order_id = $1 ORDER BY is_bump ASC, created_at ASC', [order.id]);
   return {
     ...order,
@@ -2394,6 +2469,19 @@ export async function createOrder(req: AuthenticatedRequest, res: Response) {
   const qty = parseInt(quantity, 10) || 1;
   if (qty <= 0 || qty > 1000) {
     return res.status(400).json({ error: 'Quantity must be between 1 and 1000.' });
+  }
+  // NORQVA-0164: CPF desta compra fica no pedido (cifrado), não no cadastro: assim quem compra de novo
+  // informa o CPF sem que o checkout público possa alterar o cadastro de um e-mail que já existe.
+  let orderCpfEncrypted: string | null = null;
+  let orderCpfKeyVersion: number | null = null;
+  if (req.body?.cpf_cnpj !== undefined && req.body?.cpf_cnpj !== null && String(req.body.cpf_cnpj).trim() !== '') {
+    const orderCpf = String(req.body.cpf_cnpj).replace(/\D/g, '');
+    if (!validateCpf(orderCpf)) {
+      return res.status(400).json({ error: 'Informe um CPF válido para continuar.' });
+    }
+    const enc = encryptData(orderCpf, getEncryptionKey());
+    orderCpfEncrypted = enc.encryptedText;
+    orderCpfKeyVersion = 1;
   }
   // NORQVA-0032: o navegador só diz se quer o adicional; preço e oferta do adicional vêm do servidor
   const wantsBump = req.body?.with_bump === true;
@@ -2543,15 +2631,15 @@ export async function createOrder(req: AuthenticatedRequest, res: Response) {
          checkout_token_hash, checkout_token_expires_at,
          visitor_id, session_id, fbclid, utm_source, utm_medium, utm_campaign, utm_content, attribution_metadata,
          fbc, fbp, client_ip_address, client_user_agent, event_source_url,
-         data_provenance
+         data_provenance, checkout_cpf_cnpj_encrypted, checkout_cpf_cnpj_key_version
        )
-       VALUES ($1, $2, $3, 'PENDING', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21)`,
+       VALUES ($1, $2, $3, 'PENDING', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
       [
         orderId, cleanCustomerId, totalAmount, idempotency_key, isDemo,
         tokenHash, tokenExpiresAt,
         visitor_id, session_id, fbclid, utm_source, utm_medium, utm_campaign, utm_content, attribution_metadata,
         fbc, fbp, client_ip_address, client_user_agent, event_source_url,
-        derivedProvenance
+        derivedProvenance, orderCpfEncrypted, orderCpfKeyVersion
       ]
     );
 
@@ -3290,16 +3378,26 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
     const customer = customerQuery.rows[0];
 
     // Decrypt CPF/CNPJ if needed
+    // NORQVA-0164: ordem de preferência = CPF desta compra (no pedido) > CPF enviado nesta cobrança
+    // (protegido pelo checkout token) > CPF que ficou no cadastro. Nenhum deles é gravado no log.
     let decryptedCpf: string | undefined;
-    if (customer.cpf_cnpj_encrypted) {
+    if (order.checkout_cpf_cnpj_encrypted) {
+      try {
+        decryptedCpf = decryptData(order.checkout_cpf_cnpj_encrypted, encKey, order.checkout_cpf_cnpj_key_version || 1);
+      } catch {
+        console.error(JSON.stringify({ event: 'ORDER_CPF_DECRYPT_FAILED', order_id: order.id }));
+      }
+    }
+    if (!decryptedCpf && cpf_cnpj) {
+      const requestCpf = String(cpf_cnpj).replace(/\D/g, '');
+      if (validateCpf(requestCpf)) decryptedCpf = requestCpf;
+    }
+    if (!decryptedCpf && customer.cpf_cnpj_encrypted) {
       try {
         decryptedCpf = decryptData(customer.cpf_cnpj_encrypted, encKey, customer.cpf_cnpj_encryption_key_version || 1);
-      } catch (decErr) {
-        console.error('Failed to decrypt customer CPF/CNPJ:', decErr);
+      } catch {
+        console.error(JSON.stringify({ event: 'CUSTOMER_CPF_DECRYPT_FAILED', customer_id: customer.id }));
       }
-    } else if (cpf_cnpj) {
-      // If client supplied one during checkout, use it!
-      decryptedCpf = cpf_cnpj.replace(/\D/g, '');
     }
 
     // 2. Resolve Customer ID mapping
@@ -3450,6 +3548,13 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
       await pool.query(
         'UPDATE customers SET cpf_cnpj_encrypted = NULL, cpf_cnpj_hash = NULL WHERE id = $1',
         [customer.id]
+      );
+    }
+    // NORQVA-0164: o CPF da compra também sai do pedido assim que a cobrança existe
+    if (order.checkout_cpf_cnpj_encrypted) {
+      await pool.query(
+        'UPDATE orders SET checkout_cpf_cnpj_encrypted = NULL, checkout_cpf_cnpj_key_version = NULL WHERE id = $1',
+        [order.id]
       );
     }
 

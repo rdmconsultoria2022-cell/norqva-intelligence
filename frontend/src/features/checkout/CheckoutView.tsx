@@ -279,6 +279,8 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
         ...(bump && withBump ? { with_bump: true } : {}),
         ...(extraCodes.length > 0 ? { extra_offer_human_ids: extraCodes } : {}),
         customer_id: customerId,
+        // NORQVA-0164: o CPF desta compra vai no pedido (o cadastro de quem já comprou não é alterado)
+        ...(cleanCpf ? { cpf_cnpj: cleanCpf } : {}),
         quantity: quantity,
         idempotency_key: idempotencyKey,
         visitor_id: attrCtx.visitor_id,

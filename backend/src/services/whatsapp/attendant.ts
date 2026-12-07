@@ -525,6 +525,8 @@ async function newOrder(ctx: Ctx, offer: any, customerId: string): Promise<{ ord
     body: {
       offer_id: offer.id,
       customer_id: customerId,
+      // NORQVA-0164: CPF da compra vai no pedido (o cadastro de quem já comprou não é alterado)
+      ...(recallCpf(ctx.conv.id) ? { cpf_cnpj: recallCpf(ctx.conv.id) } : {}),
       quantity: 1,
       idempotency_key: crypto.randomUUID(),
       ...origin

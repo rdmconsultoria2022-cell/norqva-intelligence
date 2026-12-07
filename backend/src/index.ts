@@ -4,7 +4,7 @@ import dotenv from 'dotenv';
 import * as db from './db/db';
 import { runMigrations } from './db/migrations';
 import { seedDemoData } from './db/seed';
-import { requireRole, requireRoleOrCheckoutToken } from './middleware/auth';
+import { requireRole, requireRoleOrCheckoutToken, optionalStaffSession } from './middleware/auth';
 import { signSupabaseToken } from './utils/token';
 import {
   getDashboard,
@@ -425,7 +425,8 @@ app.post('/api/public/telemetry/events', generalRateLimiter, recordFunnelEvent);
 // NORQVA-0054: página → WhatsApp com código de origem
 app.post('/api/public/whatsapp/ref', checkoutRateLimiter, postPublicWhatsAppRef);
 app.get('/api/admin/telemetry/funnel-summary', requireRole(['ADMIN', 'INTELLIGENCE', 'PERFORMANCE', 'OPERATIONS']), getFunnelEventsSummary);
-app.post('/api/customers', checkoutRateLimiter, createCustomer);
+// NORQVA-0164: público (checkout) sem alterar cadastro existente; equipe validada no backend pode corrigir
+app.post('/api/customers', checkoutRateLimiter, optionalStaffSession(['ADMIN', 'OPERATIONS']), createCustomer);
 app.get('/api/customers', requireRole(['ADMIN', 'OPERATIONS', 'PERFORMANCE', 'INTELLIGENCE']), getCustomers);
 app.post('/api/checkout', checkoutRateLimiter, createOrder);
 app.get('/api/orders', requireRole(['ADMIN', 'INTELLIGENCE', 'PRODUCT', 'CREATIVE', 'PERFORMANCE', 'OPERATIONS']), getOrders);

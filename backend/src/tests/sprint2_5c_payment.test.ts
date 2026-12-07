@@ -917,7 +917,8 @@ describe('NORQVA Sprint 2.5 Gate 2.5C - Payment & Pix Integration', () => {
 
       expect([200, 201]).toContain(res.status);
       expect(res.body.id).toBeDefined();
-      expect(res.body.email).toBe(uniqueEmail);
+      // NORQVA-0164: o checkout público devolve só o id (nenhum dado pessoal na resposta)
+      expect(Object.keys(res.body)).toEqual(['id']);
     });
 
     test('Q04: POST /api/checkout without auth headers creates order and issues checkout_token', async () => {
