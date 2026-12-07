@@ -2342,7 +2342,7 @@ export async function createCustomer(req: AuthenticatedRequest, res: Response) {
         customerId = inserted.rows[0].id;
         await writeAuditLog(pool, null, 'CUSTOMER_CREATED_PUBLIC', `Cadastro de comprador criado pelo checkout público (${customerId}).`, null, customerId, isDemo).catch(() => null);
       } else {
-        const existing = await pool.query('SELECT id, name, phone FROM customers WHERE email = $1 AND is_demo = $2', [normalizedEmail, isDemo]);
+        const existing = await pool.query('SELECT id, name, phone, cpf_cnpj_hash FROM customers WHERE email = $1 AND is_demo = $2', [normalizedEmail, isDemo]);
         const row = existing.rows[0];
         if (!row) return res.status(500).json({ error: 'Failed to process customer.' });
         customerId = row.id;
@@ -2350,7 +2350,7 @@ export async function createCustomer(req: AuthenticatedRequest, res: Response) {
         const ignored: string[] = [];
         if (row.name !== cleanName) ignored.push('nome');
         if (cleanPhone && row.phone !== cleanPhone) ignored.push('telefone');
-        if (encryptedCpf) ignored.push('cpf');
+        if (cpfHash && row.cpf_cnpj_hash && row.cpf_cnpj_hash !== cpfHash) ignored.push('cpf');
         if (ignored.length > 0) {
           await writeAuditLog(
             pool,
@@ -2443,6 +2443,8 @@ async function fetchOrderWithItems(client: Pool | PoolClient, filterClause: stri
   // NORQVA-0164: o CPF cifrado da compra nunca sai na resposta
   delete order.checkout_cpf_cnpj_encrypted;
   delete order.checkout_cpf_cnpj_key_version;
+  delete order.checkout_customer_name;
+  delete order.checkout_customer_phone;
   const itemsRes = await client.query('SELECT * FROM order_items WHERE order_id = $1 ORDER BY is_bump ASC, created_at ASC', [order.id]);
   return {
     ...order,
@@ -2483,6 +2485,11 @@ export async function createOrder(req: AuthenticatedRequest, res: Response) {
     orderCpfEncrypted = enc.encryptedText;
     orderCpfKeyVersion = 1;
   }
+  // NORQVA-0164: nome e telefone digitados nesta compra (usados só se o cadastro do e-mail for de outra pessoa)
+  const buyerNameRaw = typeof req.body?.buyer_name === 'string' ? req.body.buyer_name.trim().slice(0, 255) : '';
+  const orderBuyerName = buyerNameRaw && validateFullName(buyerNameRaw) ? buyerNameRaw : null;
+  const buyerPhoneRaw = typeof req.body?.buyer_phone === 'string' ? req.body.buyer_phone.replace(/\D/g, '').slice(0, 20) : '';
+  const orderBuyerPhone = buyerPhoneRaw.length >= 10 ? buyerPhoneRaw : null;
   // NORQVA-0032: o navegador só diz se quer o adicional; preço e oferta do adicional vêm do servidor
   const wantsBump = req.body?.with_bump === true;
   // NORQVA-0063: livros avulsos da coleção no mesmo pedido (só os códigos; preço e oferta vêm do servidor)
@@ -2631,15 +2638,17 @@ export async function createOrder(req: AuthenticatedRequest, res: Response) {
          checkout_token_hash, checkout_token_expires_at,
          visitor_id, session_id, fbclid, utm_source, utm_medium, utm_campaign, utm_content, attribution_metadata,
          fbc, fbp, client_ip_address, client_user_agent, event_source_url,
-         data_provenance, checkout_cpf_cnpj_encrypted, checkout_cpf_cnpj_key_version
+         data_provenance, checkout_cpf_cnpj_encrypted, checkout_cpf_cnpj_key_version,
+         checkout_customer_name, checkout_customer_phone
        )
-       VALUES ($1, $2, $3, 'PENDING', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)`,
+       VALUES ($1, $2, $3, 'PENDING', $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25)`,
       [
         orderId, cleanCustomerId, totalAmount, idempotency_key, isDemo,
         tokenHash, tokenExpiresAt,
         visitor_id, session_id, fbclid, utm_source, utm_medium, utm_campaign, utm_content, attribution_metadata,
         fbc, fbp, client_ip_address, client_user_agent, event_source_url,
-        derivedProvenance, orderCpfEncrypted, orderCpfKeyVersion
+        derivedProvenance, orderCpfEncrypted, orderCpfKeyVersion,
+        orderBuyerName, orderBuyerPhone
       ]
     );
 
@@ -3377,28 +3386,73 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
     const customerQuery = await pool.query('SELECT * FROM customers WHERE id = $1', [order.customer_id]);
     const customer = customerQuery.rows[0];
 
-    // Decrypt CPF/CNPJ if needed
-    // NORQVA-0164: ordem de preferência = CPF desta compra (no pedido) > CPF enviado nesta cobrança
-    // (protegido pelo checkout token) > CPF que ficou no cadastro. Nenhum deles é gravado no log.
-    let decryptedCpf: string | undefined;
+    // NORQVA-0164: CPF desta compra (pedido, ou o enviado nesta cobrança, protegidos pelo checkout token) e
+    // CPF que ficou no cadastro (só existe logo depois de criar um cadastro novo). Nenhum deles vai para o log.
+    let buyerCpf: string | undefined;
     if (order.checkout_cpf_cnpj_encrypted) {
       try {
-        decryptedCpf = decryptData(order.checkout_cpf_cnpj_encrypted, encKey, order.checkout_cpf_cnpj_key_version || 1);
+        buyerCpf = decryptData(order.checkout_cpf_cnpj_encrypted, encKey, order.checkout_cpf_cnpj_key_version || 1);
       } catch {
         console.error(JSON.stringify({ event: 'ORDER_CPF_DECRYPT_FAILED', order_id: order.id }));
       }
     }
-    if (!decryptedCpf && cpf_cnpj) {
+    if (!buyerCpf && cpf_cnpj) {
       const requestCpf = String(cpf_cnpj).replace(/\D/g, '');
-      if (validateCpf(requestCpf)) decryptedCpf = requestCpf;
+      if (validateCpf(requestCpf)) buyerCpf = requestCpf;
     }
-    if (!decryptedCpf && customer.cpf_cnpj_encrypted) {
+    let storedCpf: string | undefined;
+    if (customer.cpf_cnpj_encrypted) {
       try {
-        decryptedCpf = decryptData(customer.cpf_cnpj_encrypted, encKey, customer.cpf_cnpj_encryption_key_version || 1);
+        storedCpf = decryptData(customer.cpf_cnpj_encrypted, encKey, customer.cpf_cnpj_encryption_key_version || 1);
       } catch {
         console.error(JSON.stringify({ event: 'CUSTOMER_CPF_DECRYPT_FAILED', customer_id: customer.id }));
       }
     }
+    const decryptedCpf: string | undefined = buyerCpf || storedCpf;
+
+    // NORQVA-0164: em pedido real, o cliente do Asaas de um e-mail já cadastrado só é usado se o CPF de quem
+    // está comprando for o mesmo desse cliente. Senão a cobrança mostraria (na página do Asaas) os dados de
+    // outra pessoa, ou o CPF de quem compra ficaria ligado ao cadastro dela. O cadastro "é" de quem compra
+    // quando o CPF bate com o hash gravado nele (cadastro criado agora) ou com o CPF do cliente no Asaas.
+    const verifyOwnership = !customer.is_demo;
+    const ownsLocalRecord = !!(decryptedCpf && customer.cpf_cnpj_hash && generateHmacHash(decryptedCpf, hashSecret) === customer.cpf_cnpj_hash);
+    const ownsProviderCustomer = async (providerId: string, knownCpf?: string | null): Promise<boolean> => {
+      if (!verifyOwnership || ownsLocalRecord) return true;
+      if (!decryptedCpf) return false;
+      let providerCpf: string | null;
+      if (knownCpf !== undefined && knownCpf !== null) {
+        providerCpf = String(knownCpf).replace(/\D/g, '');
+      } else {
+        try {
+          providerCpf = await provider.getCustomerCpfCnpj(providerId);
+        } catch (lookupErr: any) {
+          // cliente apagado/inválido no Asaas (4xx): não é prova de nada, segue com cliente só desta compra
+          const st = Number(lookupErr?.statusCode) || 0;
+          if (st >= 400 && st < 500) return false;
+          throw lookupErr;
+        }
+      }
+      return !!providerCpf && providerCpf === decryptedCpf;
+    };
+    if (verifyOwnership && !decryptedCpf) {
+      const valErr: any = new Error('Informe um CPF válido para continuar.');
+      valErr.isValidationError = true;
+      throw valErr;
+    }
+    // cliente do Asaas só desta compra (nome e telefone digitados agora, sem vínculo com o cadastro)
+    const buyerName = (order.checkout_customer_name && String(order.checkout_customer_name).trim()) || null;
+    const createOrderScopedProviderCustomer = async (): Promise<string> => {
+      const id = await provider.createCustomer({
+        name: buyerName || 'Comprador',
+        email: customer.email,
+        phone: order.checkout_customer_phone || undefined,
+        cpfCnpj: decryptedCpf!,
+        externalReference: `order:${order.id}`
+      });
+      await writeAuditLog(pool, null, 'ASAAS_CUSTOMER_ORDER_SCOPED', `Cobrança do pedido ${order.id} aberta com cliente do Asaas só desta compra (CPF diferente do cadastro do e-mail).`, null, order.id, !!customer.is_demo).catch(() => null);
+      return id;
+    };
+    let orderScoped = false;
 
     // 2. Resolve Customer ID mapping
     const mappingRes = await pool.query(
@@ -3408,45 +3462,62 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
 
     if (mappingRes.rows.length > 0) {
       providerCustomerId = mappingRes.rows[0].provider_customer_id;
+      if (!(await ownsProviderCustomer(providerCustomerId))) {
+        providerCustomerId = await createOrderScopedProviderCustomer();
+        orderScoped = true;
+      }
     } else {
+      let candidateId: string | null = null;
+      let candidateCpf: string | null | undefined = undefined;
       // Try searching Asaas by externalReference (customer.id)
       const existingId = await provider.searchCustomerByExternalReference(customer.id);
       if (existingId) {
-        providerCustomerId = existingId;
+        candidateId = existingId;
       } else {
         // Search Asaas by email
         const emailMatches = await provider.searchCustomerByEmail(customer.email);
         if (emailMatches.length > 1) {
           throw new Error('PROVIDER_CUSTOMER_RECONCILIATION_ANOMALY: Multiple customers found on provider with same email.');
         } else if (emailMatches.length === 1) {
-          providerCustomerId = emailMatches[0].id;
-        } else {
-          // If CPF/CNPJ is required, check presence and validity
-          if (!decryptedCpf || !validateCpf(decryptedCpf)) {
-            const valErr: any = new Error('Informe um CPF válido para continuar.');
-            valErr.isValidationError = true;
-            throw valErr;
-          }
-          // Register customer in Asaas
-          providerCustomerId = await provider.createCustomer({
-            name: customer.name,
-            email: customer.email,
-            phone: customer.phone || undefined,
-            cpfCnpj: decryptedCpf,
-            externalReference: customer.id
-          });
+          candidateId = emailMatches[0].id;
+          candidateCpf = emailMatches[0].cpfCnpj ?? undefined;
         }
       }
 
-      // Save mapping in database
-      try {
-        await pool.query(
-          `INSERT INTO payment_provider_customers (customer_id, provider, provider_customer_id, provider_environment, is_demo)
-           VALUES ($1, 'ASAAS', $2, $3, $4)`,
-          [customer.id, providerCustomerId, providerEnv, customer.is_demo]
-        );
-      } catch (mapErr: any) {
-        if (mapErr.code !== '23505') throw mapErr;
+      if (candidateId && (await ownsProviderCustomer(candidateId, candidateCpf))) {
+        providerCustomerId = candidateId;
+      } else if (candidateId || (verifyOwnership && !ownsLocalRecord)) {
+        // existe cliente no Asaas de outra pessoa, ou o cadastro do e-mail não é comprovadamente de quem compra
+        providerCustomerId = await createOrderScopedProviderCustomer();
+        orderScoped = true;
+      } else {
+        // If CPF/CNPJ is required, check presence and validity
+        if (!decryptedCpf || !validateCpf(decryptedCpf)) {
+          const valErr: any = new Error('Informe um CPF válido para continuar.');
+          valErr.isValidationError = true;
+          throw valErr;
+        }
+        // Register customer in Asaas
+        providerCustomerId = await provider.createCustomer({
+          name: customer.name,
+          email: customer.email,
+          phone: customer.phone || undefined,
+          cpfCnpj: decryptedCpf,
+          externalReference: customer.id
+        });
+      }
+
+      // Save mapping in database (nunca para o cliente só desta compra)
+      if (!orderScoped) {
+        try {
+          await pool.query(
+            `INSERT INTO payment_provider_customers (customer_id, provider, provider_customer_id, provider_environment, is_demo)
+             VALUES ($1, 'ASAAS', $2, $3, $4)`,
+            [customer.id, providerCustomerId, providerEnv, customer.is_demo]
+          );
+        } catch (mapErr: any) {
+          if (mapErr.code !== '23505') throw mapErr;
+        }
       }
     }
 
@@ -3515,6 +3586,13 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
       if (!isAsaasCustomerRejection(chargeErr) || !decryptedCpf || !validateCpf(decryptedCpf)) throw chargeErr;
       console.warn(JSON.stringify({ event: 'ASAAS_CUSTOMER_REJECTED_RETRY', payment_id: paymentId }));
       const oldProviderCustomerId = providerCustomerId;
+      // NORQVA-0164: só refaz (e troca o vínculo do cadastro) quem comprovou ser o dono do cadastro.
+      // Cliente só desta compra recusado, ou dono não comprovado: outro cliente só desta compra.
+      if (orderScoped || (verifyOwnership && !ownsLocalRecord)) {
+        providerCustomerId = await createOrderScopedProviderCustomer();
+        orderScoped = true;
+        responseBody = await chargeOnce();
+      } else {
       providerCustomerId = await provider.createCustomer({
         name: customer.name,
         email: customer.email,
@@ -3541,6 +3619,7 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
       }
       await writeAuditLog(pool, null, 'ASAAS_CUSTOMER_RECREATED', `Cliente do Asaas refeito para o pedido ${payment.human_id} (o anterior foi recusado).`, oldProviderCustomerId || null, providerCustomerId, !!customer.is_demo);
       responseBody = await chargeOnce();
+      }
     }
 
     // Minimização PII: Clear local CPF/CNPJ if we successfully created the mapping
@@ -3551,9 +3630,11 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
       );
     }
     // NORQVA-0164: o CPF da compra também sai do pedido assim que a cobrança existe
-    if (order.checkout_cpf_cnpj_encrypted) {
+    if (order.checkout_cpf_cnpj_encrypted || order.checkout_customer_name || order.checkout_customer_phone) {
       await pool.query(
-        'UPDATE orders SET checkout_cpf_cnpj_encrypted = NULL, checkout_cpf_cnpj_key_version = NULL WHERE id = $1',
+        `UPDATE orders SET checkout_cpf_cnpj_encrypted = NULL, checkout_cpf_cnpj_key_version = NULL,
+                checkout_customer_name = NULL, checkout_customer_phone = NULL
+         WHERE id = $1`,
         [order.id]
       );
     }

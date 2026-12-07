@@ -137,6 +137,18 @@ export async function runPaymentSweep(pool: Pool, deps: PaymentSweepDeps): Promi
     console.warn('[PAYMENT SWEEP] whatsapp pix reminder error', err?.message);
   }
 
+  // 8. NORQVA-0164 (LGPD): CPF e contato digitados num pedido que não foi pago saem do pedido em 48 h
+  try {
+    await pool.query(
+      `UPDATE orders SET checkout_cpf_cnpj_encrypted = NULL, checkout_cpf_cnpj_key_version = NULL,
+              checkout_customer_name = NULL, checkout_customer_phone = NULL
+       WHERE (checkout_cpf_cnpj_encrypted IS NOT NULL OR checkout_customer_name IS NOT NULL OR checkout_customer_phone IS NOT NULL)
+         AND created_at < NOW() - INTERVAL '48 hours'`
+    );
+  } catch (err: any) {
+    console.warn('[PAYMENT SWEEP] checkout pii purge error', err?.code || null);
+  }
+
   return result;
 }
 

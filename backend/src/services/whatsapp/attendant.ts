@@ -491,7 +491,7 @@ async function reusablePayment(ctx: Ctx, offerId: string, method: 'PIX' | 'CREDI
   return r.rows[0] || null;
 }
 
-async function newOrder(ctx: Ctx, offer: any, customerId: string): Promise<{ orderId?: string; token?: string; error?: string }> {
+async function newOrder(ctx: Ctx, offer: any, customerId: string, buyerName?: string): Promise<{ orderId?: string; token?: string; error?: string }> {
   // NORQVA-0054: com código de origem, o pedido herda a campanha, o anúncio e o clique da página
   // (a venda conta para a campanha e a Meta liga a compra ao anúncio). Sem código: origem "whatsapp".
   const ref = await refForConversation(ctx.pool, ctx.conv.id).catch(() => null);
@@ -527,6 +527,8 @@ async function newOrder(ctx: Ctx, offer: any, customerId: string): Promise<{ ord
       customer_id: customerId,
       // NORQVA-0164: CPF da compra vai no pedido (o cadastro de quem já comprou não é alterado)
       ...(recallCpf(ctx.conv.id) ? { cpf_cnpj: recallCpf(ctx.conv.id) } : {}),
+      ...(buyerName ? { buyer_name: buyerName } : {}),
+      ...(ctx.conv.contact_phone ? { buyer_phone: String(ctx.conv.contact_phone) } : {}),
       quantity: 1,
       idempotency_key: crypto.randomUUID(),
       ...origin
@@ -595,7 +597,7 @@ async function toolPix(ctx: Ctx, args: any) {
   }
   const cust = await ensureCustomer(ctx, args);
   if (cust.error) return { ok: false, error: cust.error };
-  const ord = await newOrder(ctx, offer, cust.id!);
+  const ord = await newOrder(ctx, offer, cust.id!, String(args.full_name || '').trim() || undefined);
   if (ord.error) return { ok: false, error: ord.error };
   const r = await invoke(ctx.pool, checkoutPix, {
     params: { orderId: ord.orderId },
@@ -629,7 +631,7 @@ async function toolCard(ctx: Ctx, args: any) {
   }
   const cust = await ensureCustomer(ctx, args);
   if (cust.error) return { ok: false, error: cust.error };
-  const ord = await newOrder(ctx, offer, cust.id!);
+  const ord = await newOrder(ctx, offer, cust.id!, String(args.full_name || '').trim() || undefined);
   if (ord.error) return { ok: false, error: ord.error };
   const r = await invoke(ctx.pool, checkoutCard, {
     params: { orderId: ord.orderId },

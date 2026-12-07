@@ -173,6 +173,13 @@ export class AsaasPaymentProvider {
     return null;
   }
 
+  /** NORQVA-0164: CPF/CNPJ (só dígitos) do cliente no Asaas, para conferir se é o mesmo comprador. */
+  async getCustomerCpfCnpj(providerCustomerId: string): Promise<string | null> {
+    const res = await this.request<{ cpfCnpj?: string | null }>(`/customers/${encodeURIComponent(providerCustomerId)}`, 'GET');
+    const digits = String(res?.cpfCnpj || '').replace(/\D/g, '');
+    return digits || null;
+  }
+
   async searchCustomerByEmail(email: string): Promise<{ id: string; cpfCnpj?: string; name: string }[]> {
     const res = await this.request<{ data: { id: string; cpfCnpj?: string; name: string }[] }>(`/customers?email=${encodeURIComponent(email)}`, 'GET');
     return res.data || [];

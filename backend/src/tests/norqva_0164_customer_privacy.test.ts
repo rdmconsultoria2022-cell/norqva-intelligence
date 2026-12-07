@@ -8,7 +8,7 @@ import app from '../index';
 import { initializeDB } from '../db/db';
 import { runMigrations } from '../db/migrations';
 import { signSupabaseToken } from '../utils/token';
-import { encryptData, decryptData } from '../utils/crypto';
+import { encryptData, decryptData, generateHmacHash } from '../utils/crypto';
 import { AsaasPaymentProvider } from '../utils/payment';
 import { resetAllRateLimits } from '../middleware/rateLimiter';
 import { clearTestEmails, emailService } from '../services/emailService';
@@ -84,7 +84,11 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
     await q('DELETE FROM order_deliveries WHERE order_id = ANY($1::uuid[])', [ords]);
     await q('DELETE FROM payment_webhook_events WHERE payment_id IN (SELECT id FROM payments WHERE order_id = ANY($1::uuid[]))', [ords]);
     await q('DELETE FROM capi_events WHERE order_id = ANY($1::uuid[])', [ords]);
-    await q('DELETE FROM commercial_funnel_events WHERE event_id = ANY($1)', [ords.map((o: string) => `paid_${o}`)]);
+    const pays = (await pool.query('SELECT id FROM payments WHERE order_id = ANY($1::uuid[])', [ords])).rows.map((r: any) => r.id);
+    await q('DELETE FROM commercial_funnel_events WHERE event_id = ANY($1)', [[
+      ...ords.map((o: string) => `paid_${o}`),
+      ...pays.flatMap((p: string) => [`pix_gen_${p}`, `card_gen_${p}`, `pix_exp_${p}`])
+    ]]);
     await q('DELETE FROM payments WHERE order_id = ANY($1::uuid[])', [ords]);
     await q('DELETE FROM order_access_emails WHERE order_id = ANY($1::uuid[])', [ords]);
     await q('DELETE FROM order_items WHERE order_id = ANY($1::uuid[])', [ords]);
@@ -119,8 +123,8 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
   async function seedVictim(email: string) {
     const enc = encryptData(CPF_VITIMA, process.env.ENCRYPTION_KEY!).encryptedText;
     await pool.query(
-      `INSERT INTO customers (id, name, email, phone, is_demo, cpf_cnpj_encrypted) VALUES ($1, 'Vitória Exemplo', $2, '31911112222', false, $3)`,
-      [crypto.randomUUID(), email, enc]
+      `INSERT INTO customers (id, name, email, phone, is_demo, cpf_cnpj_encrypted, cpf_cnpj_hash) VALUES ($1, 'Vitória Exemplo', $2, '31911112222', false, $3, $4)`,
+      [crypto.randomUUID(), email, enc, generateHmacHash(CPF_VITIMA, process.env.CPF_CNPJ_HASH_SECRET!)]
     );
     return customerRow(email);
   }
@@ -251,7 +255,7 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
   // Checkout: cliente novo, cliente recorrente, Pix, cartão e entrega
   // ---------------------------------------------------------------------------------------------
 
-  function asaasMocks(opts: { mapped?: string | null } = {}) {
+  function asaasMocks(opts: { mapped?: string | null; providerCpf?: string | null; lookupStatus?: number } = {}) {
     const createCustomer = vi.spyOn(AsaasPaymentProvider.prototype, 'createCustomer').mockResolvedValue('cus_0164_novo');
     const createPix = vi.spyOn(AsaasPaymentProvider.prototype, 'createPixPayment').mockResolvedValue({
       providerPaymentId: `pay_0164_${crypto.randomUUID().slice(0, 6)}`,
@@ -275,7 +279,16 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
       vi.spyOn(AsaasPaymentProvider.prototype, 'searchCustomerByExternalReference').mockResolvedValue(opts.mapped ?? null),
       vi.spyOn(AsaasPaymentProvider.prototype, 'searchCustomerByEmail').mockResolvedValue([])
     );
-    return { createCustomer, createPix, createCard };
+    const lookup = vi.spyOn(AsaasPaymentProvider.prototype, 'getCustomerCpfCnpj').mockImplementation(async () => {
+      if (opts.lookupStatus) {
+        const e: any = new Error(`Asaas API error status ${opts.lookupStatus}`);
+        e.statusCode = opts.lookupStatus;
+        throw e;
+      }
+      return opts.providerCpf === undefined ? CPF_RECORRENTE : opts.providerCpf;
+    });
+    spies.push(lookup);
+    return { createCustomer, createPix, createCard, lookup };
   }
 
   async function checkout(email: string, name: string, cpf: string) {
@@ -283,7 +296,7 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
     expect(c.status).toBe(201);
     const o = await request(app)
       .post('/api/checkout')
-      .send({ offer_id: offerId, customer_id: c.body.id, cpf_cnpj: cpf, quantity: 1, idempotency_key: crypto.randomUUID() });
+      .send({ offer_id: offerId, customer_id: c.body.id, cpf_cnpj: cpf, buyer_name: name, buyer_phone: '11988887777', quantity: 1, idempotency_key: crypto.randomUUID() });
     expect(o.status).toBe(201);
     return { customerId: c.body.id as string, orderId: o.body.id as string, token: o.body.checkout_token as string, orderBody: o.body };
   }
@@ -302,6 +315,8 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
     const row = await customerRow(email);
     expect(row.name).toBe('Nova Compradora');
     expect(row.cpf_cnpj_encrypted).toBeNull(); // CPF apagado depois da cobrança (como antes)
+    const map = await pool.query('SELECT provider_customer_id FROM payment_provider_customers WHERE customer_id = $1', [row.id]);
+    expect(map.rows.map((r: any) => r.provider_customer_id)).toEqual(['cus_0164_novo']);
   });
 
   it('a resposta do pedido nunca traz o CPF (nem cifrado)', async () => {
@@ -318,7 +333,7 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
     expect(o.body.error).toBe('Informe um CPF válido para continuar.');
   });
 
-  it('cliente recorrente sem cadastro no Asaas: compra com o CPF do pedido, sem mudar o cadastro, e o CPF sai do pedido', async () => {
+  it('cliente recorrente sem cadastro no Asaas: compra com o CPF e o nome do pedido, sem mudar o cadastro e sem vincular, e os dados saem do pedido', async () => {
     const { createCustomer, createPix } = asaasMocks({ mapped: null });
     const email = mail('recorrente');
     await pool.query(`INSERT INTO customers (id, name, email, phone, is_demo) VALUES ($1, 'Recorrente Antiga', $2, '31955556666', false)`, [crypto.randomUUID(), email]);
@@ -328,14 +343,16 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
     expect(stored.rows[0].checkout_cpf_cnpj_encrypted).not.toContain(CPF_RECORRENTE);
     const r = await pay(o, 'pix');
     expect(r.status).toBe(201);
-    expect(createCustomer).toHaveBeenCalledWith(expect.objectContaining({ name: 'Recorrente Antiga', phone: '31955556666', cpfCnpj: CPF_RECORRENTE }));
+    expect(createCustomer).toHaveBeenCalledWith(expect.objectContaining({ name: 'Recorrente Antiga', phone: '11988887777', cpfCnpj: CPF_RECORRENTE, externalReference: `order:${o.orderId}` }));
     expect(createPix).toHaveBeenCalledTimes(1);
-    const after = await pool.query('SELECT checkout_cpf_cnpj_encrypted FROM orders WHERE id = $1', [o.orderId]);
-    expect(after.rows[0].checkout_cpf_cnpj_encrypted).toBeNull();
+    const after = await pool.query('SELECT checkout_cpf_cnpj_encrypted, checkout_customer_name, checkout_customer_phone FROM orders WHERE id = $1', [o.orderId]);
+    expect(after.rows[0]).toEqual({ checkout_cpf_cnpj_encrypted: null, checkout_customer_name: null, checkout_customer_phone: null });
     const row = await customerRow(email);
     expect(row.name).toBe('Recorrente Antiga');
     expect(row.phone).toBe('31955556666');
     expect(row.cpf_cnpj_encrypted).toBeNull();
+    const map = await pool.query('SELECT 1 FROM payment_provider_customers WHERE customer_id = $1', [row.id]);
+    expect(map.rows.length).toBe(0);
   });
 
   it('cliente recorrente já ligado ao Asaas: compra no Pix sem criar outro cliente', async () => {
@@ -352,6 +369,7 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
   it('o CPF do pedido de um terceiro não muda a compra da vítima (cada pedido usa o seu)', async () => {
     const { createCustomer } = asaasMocks({ mapped: null });
     const email = mail('vitima7');
+    createCustomer.mockClear();
     await pool.query(`INSERT INTO customers (id, name, email, phone, is_demo) VALUES ($1, 'Vitória Exemplo', $2, '31911112222', false)`, [crypto.randomUUID(), email]);
     // atacante cria um pedido com o e-mail da vítima e o CPF dele, mas não paga
     await checkout(email, 'Atacante Qualquer', CPF_ATACANTE);
@@ -393,5 +411,54 @@ describe.sequential('NORQVA-0164 — dados pessoais de compradores', () => {
     expect(ord.rows[0].status).toBe('PAID');
     const d = await pool.query("SELECT asset_id FROM order_deliveries WHERE order_id = $1 AND status = 'ACTIVE'", [o.orderId]);
     expect(d.rows.map((x: any) => x.asset_id)).toEqual([assetId]);
+  });
+
+  it('e-mail de outra pessoa já ligada ao Asaas: a cobrança NÃO usa o cliente dela (nada dela aparece na página de pagamento)', async () => {
+    const { createCustomer, createCard, lookup } = asaasMocks({ mapped: 'cus_0164_vitima', providerCpf: CPF_VITIMA });
+    const email = mail('vitima8');
+    const vid = crypto.randomUUID();
+    await pool.query(`INSERT INTO customers (id, name, email, phone, is_demo) VALUES ($1, 'Vitória Exemplo', $2, '31911112222', false)`, [vid, email]);
+    await pool.query(`INSERT INTO payment_provider_customers (customer_id, provider, provider_customer_id, provider_environment, is_demo) VALUES ($1, 'ASAAS', 'cus_0164_vitima', 'SANDBOX', false)`, [vid]);
+    const o = await checkout(email, 'Atacante Qualquer', CPF_ATACANTE);
+    const r = await pay(o, 'card');
+    expect(r.status).toBe(201);
+    expect(lookup).toHaveBeenCalledWith('cus_0164_vitima');
+    expect(createCustomer).toHaveBeenCalledWith(expect.objectContaining({ name: 'Atacante Qualquer', cpfCnpj: CPF_ATACANTE, externalReference: `order:${o.orderId}` }));
+    expect(createCard).toHaveBeenCalledWith(expect.objectContaining({ providerCustomerId: 'cus_0164_novo' }));
+    const map = await pool.query('SELECT provider_customer_id FROM payment_provider_customers WHERE customer_id = $1', [vid]);
+    expect(map.rows.map((x: any) => x.provider_customer_id)).toEqual(['cus_0164_vitima']);
+    expect((await customerRow(email)).name).toBe('Vitória Exemplo');
+  });
+
+  it('pedido real sem CPF nenhum não é cobrado (não dá para provar quem compra)', async () => {
+    asaasMocks({ mapped: 'cus_0164_x' });
+    const email = mail('semcpf2');
+    await pool.query(`INSERT INTO customers (id, name, email, phone, is_demo) VALUES ($1, 'Sem Cpf Antigo', $2, '31900001111', false)`, [crypto.randomUUID(), email]);
+    const cid = (await customerRow(email)).id;
+    const o = await request(app).post('/api/checkout').send({ offer_id: offerId, customer_id: cid, quantity: 1, idempotency_key: crypto.randomUUID() });
+    expect(o.status).toBe(201);
+    const r = await pay({ orderId: o.body.id, token: o.body.checkout_token }, 'pix');
+    expect(r.status).toBe(400);
+    expect(JSON.stringify(r.body)).toMatch(/CPF/);
+  });
+
+  it('cliente antigo apagado no Asaas: a consulta dá 404 e a compra segue com cliente só desta compra (NORQVA-0163 preservada)', async () => {
+    const { createCustomer, createPix } = asaasMocks({ mapped: 'cus_0164_apagado', lookupStatus: 404 });
+    const email = mail('apagado');
+    await pool.query(`INSERT INTO customers (id, name, email, phone, is_demo) VALUES ($1, 'Cliente Apagado', $2, '31922223333', false)`, [crypto.randomUUID(), email]);
+    const o = await checkout(email, 'Cliente Apagado', CPF_RECORRENTE);
+    const r = await pay(o, 'pix');
+    expect(r.status).toBe(201);
+    expect(createCustomer).toHaveBeenCalledWith(expect.objectContaining({ externalReference: `order:${o.orderId}` }));
+    expect(createPix).toHaveBeenCalledWith(expect.objectContaining({ providerCustomerId: 'cus_0164_novo' }));
+  });
+
+  it('LGPD: CPF, nome e telefone de pedido abandonado saem do pedido na varredura depois de 48 h', async () => {
+    const o = await checkout(mail('abandono'), 'Pedido Abandonado', CPF_RECORRENTE);
+    await pool.query(`UPDATE orders SET created_at = NOW() - INTERVAL '3 days' WHERE id = $1`, [o.orderId]);
+    const { runPaymentSweep } = await import('../services/paymentSweepService');
+    await runPaymentSweep(pool, { reconcile: async () => null, retryWebhookEvent: async () => null } as any);
+    const row = (await pool.query('SELECT checkout_cpf_cnpj_encrypted, checkout_customer_name, checkout_customer_phone FROM orders WHERE id = $1', [o.orderId])).rows[0];
+    expect(row).toEqual({ checkout_cpf_cnpj_encrypted: null, checkout_customer_name: null, checkout_customer_phone: null });
   });
 });

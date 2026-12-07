@@ -281,6 +281,8 @@ const CheckoutForm: React.FC<CheckoutFormProps> = ({
         customer_id: customerId,
         // NORQVA-0164: o CPF desta compra vai no pedido (o cadastro de quem já comprou não é alterado)
         ...(cleanCpf ? { cpf_cnpj: cleanCpf } : {}),
+        buyer_name: customerName.trim(),
+        ...(cleanPhone ? { buyer_phone: cleanPhone } : {}),
         quantity: quantity,
         idempotency_key: idempotencyKey,
         visitor_id: attrCtx.visitor_id,

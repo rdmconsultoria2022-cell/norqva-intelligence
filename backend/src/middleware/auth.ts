@@ -187,6 +187,12 @@ export function requireRole(allowedRoles: string[]) {
 export function optionalStaffSession(allowedRoles: string[]) {
   return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
     req.user = undefined;
+    // cabeçalhos simulados (x-user-*) só existem no modo de demonstração fora de produção; no resto, nem entram
+    const demoHeaders = (process.env.AUTH_MODE || 'demo') === 'demo' && process.env.NODE_ENV !== 'production';
+    if (!demoHeaders) {
+      delete req.headers['x-user-id'];
+      delete req.headers['x-user-role'];
+    }
     const hasCredential = !!(req.headers['authorization'] || req.headers['x-user-id'] || req.headers['x-user-role']);
     if (!hasCredential) return next();
     let done = false;
