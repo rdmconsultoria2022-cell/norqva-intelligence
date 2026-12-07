@@ -19,7 +19,7 @@ o que dispensava o CPF.
   Campos enviados e ignorados ficam na auditoria (`CUSTOMER_PUBLIC_UPDATE_IGNORED`), só os nomes dos campos.
 - Equipe autenticada: cria/corrige como antes, com auditoria (`CUSTOMER_PROFILE_UPDATED`/`CUSTOMER_CREATED_STAFF`, quem e quais campos).
 - CPF da compra no pedido (`orders.checkout_cpf_cnpj_encrypted`, migration 092, só aditiva), enviado pelo checkout e pelo
-  atendente; a cobrança usa: CPF do pedido > CPF enviado na cobrança > CPF do cadastro. Apagado do pedido assim que a cobrança existe.
+  atendente; a cobrança usa: CPF do pedido > CPF enviado na cobrança (o do cadastro só em pedido de demonstração). Apagado do pedido assim que a cobrança existe.
   Nunca aparece na resposta do pedido.
 - Logs de erro do cadastro sem dados pessoais (só o código do erro).
 
