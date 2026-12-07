@@ -3408,16 +3408,21 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
         console.error(JSON.stringify({ event: 'CUSTOMER_CPF_DECRYPT_FAILED', customer_id: customer.id }));
       }
     }
-    const decryptedCpf: string | undefined = buyerCpf || storedCpf;
+    // NORQVA-0164: em pedido real, só o CPF DESTA compra prova quem compra; o que ficou no cadastro é só
+    // o valor de comparação (nunca a prova). Pedido de demonstração segue como antes.
+    const verifyOwnership = !customer.is_demo;
+    const decryptedCpf: string | undefined = verifyOwnership ? buyerCpf : (buyerCpf || storedCpf);
 
     // NORQVA-0164: em pedido real, o cliente do Asaas de um e-mail já cadastrado só é usado se o CPF de quem
     // está comprando for o mesmo desse cliente. Senão a cobrança mostraria (na página do Asaas) os dados de
     // outra pessoa, ou o CPF de quem compra ficaria ligado ao cadastro dela. O cadastro "é" de quem compra
     // quando o CPF bate com o hash gravado nele (cadastro criado agora) ou com o CPF do cliente no Asaas.
-    const verifyOwnership = !customer.is_demo;
     const ownsLocalRecord = !!(decryptedCpf && customer.cpf_cnpj_hash && generateHmacHash(decryptedCpf, hashSecret) === customer.cpf_cnpj_hash);
+    // dono comprovado do cliente do Asaas (usado também pela NORQVA-0163 para refazer o cliente e o vínculo)
+    let ownerProven = false;
+    // o cliente do Asaas sempre é conferido pelo CPF DELE (o hash local prova só o cadastro local)
     const ownsProviderCustomer = async (providerId: string, knownCpf?: string | null): Promise<boolean> => {
-      if (!verifyOwnership || ownsLocalRecord) return true;
+      if (!verifyOwnership) return true;
       if (!decryptedCpf) return false;
       let providerCpf: string | null;
       if (knownCpf !== undefined && knownCpf !== null) {
@@ -3432,7 +3437,9 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
           throw lookupErr;
         }
       }
-      return !!providerCpf && providerCpf === decryptedCpf;
+      const owned = !!providerCpf && providerCpf === decryptedCpf;
+      if (owned) ownerProven = true;
+      return owned;
     };
     if (verifyOwnership && !decryptedCpf) {
       const valErr: any = new Error('Informe um CPF válido para continuar.');
@@ -3442,12 +3449,16 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
     // cliente do Asaas só desta compra (nome e telefone digitados agora, sem vínculo com o cadastro)
     const buyerName = (order.checkout_customer_name && String(order.checkout_customer_name).trim()) || null;
     const createOrderScopedProviderCustomer = async (): Promise<string> => {
+      // idempotente: uma nova tentativa do mesmo pedido reaproveita o cliente só desta compra
+      const already = await provider.searchCustomerByExternalReference(`order:${order.id}`);
+      if (already) return already;
       const id = await provider.createCustomer({
         name: buyerName || 'Comprador',
         email: customer.email,
         phone: order.checkout_customer_phone || undefined,
         cpfCnpj: decryptedCpf!,
-        externalReference: `order:${order.id}`
+        externalReference: `order:${order.id}`,
+        notificationDisabled: true
       });
       await writeAuditLog(pool, null, 'ASAAS_CUSTOMER_ORDER_SCOPED', `Cobrança do pedido ${order.id} aberta com cliente do Asaas só desta compra (CPF diferente do cadastro do e-mail).`, null, order.id, !!customer.is_demo).catch(() => null);
       return id;
@@ -3475,7 +3486,9 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
         candidateId = existingId;
       } else {
         // Search Asaas by email
-        const emailMatches = await provider.searchCustomerByEmail(customer.email);
+        // clientes "só de um pedido" (order:<id>) nunca contam como o cliente do cadastro
+        const emailMatches = (await provider.searchCustomerByEmail(customer.email))
+          .filter(m => !String(m.externalReference || '').startsWith('order:'));
         if (emailMatches.length > 1) {
           throw new Error('PROVIDER_CUSTOMER_RECONCILIATION_ANOMALY: Multiple customers found on provider with same email.');
         } else if (emailMatches.length === 1) {
@@ -3588,7 +3601,7 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
       const oldProviderCustomerId = providerCustomerId;
       // NORQVA-0164: só refaz (e troca o vínculo do cadastro) quem comprovou ser o dono do cadastro.
       // Cliente só desta compra recusado, ou dono não comprovado: outro cliente só desta compra.
-      if (orderScoped || (verifyOwnership && !ownsLocalRecord)) {
+      if (orderScoped || (verifyOwnership && !ownsLocalRecord && !ownerProven)) {
         providerCustomerId = await createOrderScopedProviderCustomer();
         orderScoped = true;
         responseBody = await chargeOnce();
@@ -3623,7 +3636,8 @@ async function runCheckoutCharge(req: any, res: Response, method: 'PIX' | 'CREDI
     }
 
     // Minimização PII: Clear local CPF/CNPJ if we successfully created the mapping
-    if (decryptedCpf) {
+    // NORQVA-0164: cobrança de outra pessoa (cliente só do pedido) não mexe no cadastro do e-mail
+    if (decryptedCpf && !orderScoped) {
       await pool.query(
         'UPDATE customers SET cpf_cnpj_encrypted = NULL, cpf_cnpj_hash = NULL WHERE id = $1',
         [customer.id]

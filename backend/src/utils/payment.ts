@@ -149,6 +149,8 @@ export class AsaasPaymentProvider {
     phone?: string;
     cpfCnpj?: string;
     externalReference: string;
+    /** NORQVA-0164: sem e-mails do Asaas (cliente só de um pedido, com o e-mail de outro cadastro) */
+    notificationDisabled?: boolean;
   }): Promise<string> {
     this.ensureMutationsAllowed();
     const payload: any = {
@@ -157,6 +159,7 @@ export class AsaasPaymentProvider {
       phone: params.phone || undefined,
       externalReference: params.externalReference
     };
+    if (params.notificationDisabled) payload.notificationDisabled = true;
     if (params.cpfCnpj) {
       payload.cpfCnpj = params.cpfCnpj;
     }
@@ -180,8 +183,8 @@ export class AsaasPaymentProvider {
     return digits || null;
   }
 
-  async searchCustomerByEmail(email: string): Promise<{ id: string; cpfCnpj?: string; name: string }[]> {
-    const res = await this.request<{ data: { id: string; cpfCnpj?: string; name: string }[] }>(`/customers?email=${encodeURIComponent(email)}`, 'GET');
+  async searchCustomerByEmail(email: string): Promise<{ id: string; cpfCnpj?: string; name: string; externalReference?: string | null }[]> {
+    const res = await this.request<{ data: { id: string; cpfCnpj?: string; name: string; externalReference?: string | null }[] }>(`/customers?email=${encodeURIComponent(email)}`, 'GET');
     return res.data || [];
   }
 

@@ -374,10 +374,11 @@ describe('NORQVA Sprint 2.5 Gate 2.5C - Payment & Pix Integration', () => {
         status: 'PENDING'
       });
 
+    // NORQVA-0164: em pedido real o CPF desta compra é obrigatório (o guardado no cadastro não prova quem compra)
     const res = await request(app)
       .post(`/api/checkout/orders/${order.id}/pix`)
       .set('x-checkout-token', order.checkout_token)
-      .send({ idempotency_key: crypto.randomUUID() });
+      .send({ idempotency_key: crypto.randomUUID(), cpf_cnpj: '52998224725' });
 
     expect(res.status).toBe(201);
     const payQuery = await pool.query('SELECT * FROM payments WHERE order_id = $1', [order.id]);
