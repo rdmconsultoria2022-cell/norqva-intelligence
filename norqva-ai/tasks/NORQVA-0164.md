@@ -23,10 +23,27 @@ o que dispensava o CPF.
   Nunca aparece na resposta do pedido.
 - Logs de erro do cadastro sem dados pessoais (só o código do erro).
 
+## Cobrança de quem usa um e-mail já cadastrado (revisões 2 e 3)
+
+- Em pedido real, só o CPF DESTA compra (no pedido ou na cobrança) prova quem compra; sem ele, 400.
+- O cliente do Asaas ligado ao cadastro só é reaproveitado se o CPF dele no Asaas for o mesmo (`getCustomerCpfCnpj`).
+  Senão: cliente do Asaas só desta compra (`order:<id>`, nome/telefone digitados agora, sem e-mails do Asaas,
+  idempotente) e nenhum vínculo é gravado ou trocado. Busca por e-mail ignora clientes `order:*`.
+- NORQVA-0163 (refazer cliente apagado) só para o dono comprovado.
+- Varredura apaga CPF, nome e telefone digitados em pedido com mais de 48 h.
+- Teste G19 (sprint3_0) passou a filtrar o próprio log e ordenar (dependia da ordem física da tabela).
+
+## Riscos aceitos
+
+- Quem souber o e-mail E o CPF de um comprador passa na conferência e veria o nome dele na página do cartão do Asaas.
+- Se o Asaas responder 404 para cliente apagado, o vínculo de quem já comprou não é refeito (cada compra cria um cliente só do pedido); confirmar no sandbox.
+- E-mail novo pré-cadastrado por terceiro: o cadastro fica com o nome/telefone de quem cadastrou primeiro (não revela nada; a cobrança usa o CPF de quem compra).
+- Telefone novo de quem compra de novo não atualiza o cadastro (lembrete "Pagamentos não concluídos" usa o antigo).
+
 ## Fora do escopo (Fase 01-A)
 
 CAPI, agregações financeiras, webhooks, Experiment Guard, campanhas, Fábrica. Achados novos documentados no relatório.
 
 ## Testes
 
-`tests/norqva_0164_customer_privacy.test.ts` (17) + suíte completa do backend (154 arquivos) + frontend (111 arquivos).
+`tests/norqva_0164_customer_privacy.test.ts` (23) + suíte completa do backend (154 arquivos) + frontend (111 arquivos).

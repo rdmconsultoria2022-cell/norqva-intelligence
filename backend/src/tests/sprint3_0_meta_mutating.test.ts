@@ -519,7 +519,8 @@ describe('NORQVA — SPRINT 3.0: META MUTATING CLIENT & FAIL-CLOSED GUARDS (G01 
 
     await client.createCampaign(pool, { name: 'Audit Verified Campaign', objective: 'OUTCOME_SALES' }, context);
 
-    const logs = await pool.query("SELECT * FROM audit_logs WHERE event_type = 'META_CAMPAIGN_CREATED'");
+    // NORQVA-0164: só o log DESTA campanha (sem ORDER BY, a linha "primeira" dependia da ordem física da tabela)
+    const logs = await pool.query("SELECT * FROM audit_logs WHERE event_type = 'META_CAMPAIGN_CREATED' AND description LIKE '%Audit Verified Campaign%' ORDER BY created_at DESC");
     expect(logs.rows.length).toBeGreaterThan(0);
     const lastLog = logs.rows[0];
     expect(lastLog.description).toContain('Created Meta Campaign');
